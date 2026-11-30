@@ -77,8 +77,8 @@ def placement_trace(placements: pd.DataFrame, strategy: str, cfg: C.SimConfig) -
     """
     rows = placements[placements.strategy == strategy].reset_index(drop=True)
     d = rows.train_demand.to_numpy(float)
-    # Same order as placement.assign: static = canonical order; greedy = busiest first (stable for ties).
-    order = np.arange(len(rows)) if strategy == "static" else np.argsort(-d, kind="stable")
+    # Same order as placement.assign: static / contiguous = canonical order; greedy = busiest first (stable for ties).
+    order = np.arange(len(rows)) if strategy in ("static", "contiguous") else np.argsort(-d, kind="stable")
     t = rows.iloc[order].reset_index(drop=True)
     t.insert(0, "step", np.arange(1, len(t) + 1))
     t["slot"] = t.groupby("gpu_id").cumcount()
@@ -93,6 +93,15 @@ def placement_traces(cfg_json: str) -> dict[str, pd.DataFrame]:
     cfg = C.SimConfig.from_dict(json.loads(cfg_json))
     pl = ui.plan(cfg_json)
     return {s: placement_trace(pl, s, cfg) for s in C.STRATEGIES}
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def strategy_trace(cfg_json: str, strategy: str) -> pd.DataFrame:
+    """placement_trace for one strategy outside the published three (e.g. vLLM's contiguous layout)."""
+    cfg = C.SimConfig.from_dict(json.loads(cfg_json))
+    r = ui.routing()
+    pl = ui.P.plan(ui.D.demand(r, cfg.train_ids), cfg, [strategy])
+    return placement_trace(pl, strategy, cfg)
 
 
 def busy_time(trace: pd.DataFrame, cfg: C.SimConfig, upto: int | None = None) -> np.ndarray:

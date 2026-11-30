@@ -1,4 +1,6 @@
 """One picture per scene, based on existing saved evidence and the existing placement visualiser."""
+import json
+
 import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
@@ -57,12 +59,15 @@ elif step == 2:
     st.markdown('Each small square is **one expert**. Each large group is a **simulated GPU**. Watch all 1,024 experts '
                 'fly into place; brighter squares are busier experts, and the bars show how much work each GPU gets.')
     ui.badge('simulated')
-    method = st.segmented_control('Compare two methods', ['static', 'demand_aware'], default='demand_aware',
-                                  format_func=lambda x: 'Simple placement' if x == 'static' else 'Demand-aware placement', key='present_method') or 'demand_aware'
-    traces = G.placement_traces(ui.cfg_key(ui.C.DEFAULT))
-    # same bar scale for both methods, so the uneven simple placement is visible at a glance
-    ymax = max(float(G.busy_time(traces[m], ui.C.DEFAULT).max()) for m in ('static', 'demand_aware'))
-    order = 'in model order' if method == 'static' else 'busiest first'
+    labels = {'static': 'Simple placement', 'contiguous': 'vLLM default', 'demand_aware': 'Demand-aware placement'}
+    method = st.segmented_control('Compare methods', list(labels), default='demand_aware',
+                                  format_func=labels.get, key='present_method') or 'demand_aware'
+    key = ui.cfg_key(ui.C.DEFAULT)
+    traces = dict(G.placement_traces(key), contiguous=G.strategy_trace(key, 'contiguous'))
+    # same bar scale for every method, so the uneven layouts are visible at a glance
+    ymax = max(float(G.busy_time(traces[m], ui.C.DEFAULT).max()) for m in labels)
+    order = {'static': 'in model order', 'contiguous': 'equal blocks per layer, as vLLM deploys',
+             'demand_aware': 'busiest first'}[method]
     components.html(PM.placement_motion_html(traces[method], ui.C.DEFAULT, ui.STRATEGY_LABEL[method], order, ymax),
                     height=PM.HEIGHT)
     with st.expander('Step through the placement frame by frame', icon=':material/slow_motion_video:'):
@@ -71,7 +76,8 @@ elif step == 2:
                  key=f'present_gpu_{method}')
     takeaway = f'On the three held-out questions, demand-aware placement reduces the busiest GPU’s load proxy by {cut:.1f}%.'
     notes = 'The picture uses training demand to construct the plan; the headline improvement is checked on held-out questions. '
-    notes += 'Fast GPUs can handle more work. Speeds 1.0, 1.3, 0.8 and 1.6 are assumptions. These bars show a load proxy, not measured utilisation or milliseconds.'
+    notes += 'Fast GPUs can handle more work. Speeds 1.0, 1.3, 0.8 and 1.6 are assumptions. These bars show a load proxy, not measured utilisation or milliseconds. '
+    notes += '"vLLM default" is the layout a real vLLM deployment uses today: each GPU gets an equal block of every layer\'s experts, ignoring demand and speed.'
     details = ('app_pages/gpu_sim.py', 'Explore the GPUs and question animation')
 elif step == 3:
     st.markdown('A better layout is not free: experts must be copied while requests are still running.')
@@ -117,11 +123,42 @@ elif step == 4:
     details = ('app_pages/multisite.py', 'Explore the full multi-site experiment')
 else:
     st.markdown('The project shows how measured routing can guide placement—and why moving experts needs a separate decision.')
-    fig = go.Figure(go.Bar(x=['Simple', 'Load-balanced', 'Demand-aware'],
-                          y=[held.loc[s, 'peak_test_load'] for s in ui.C.STRATEGIES],
-                          marker_color=[ui.SLATE, ui.BLUE, ui.TEAL], texttemplate='%{y:.0f}', textposition='outside'))
+    # vLLM default and layer-aware come from scripts/evaluate_layer_aware.py (same split, same simulated cluster)
+    la_run = V.latest_run('layer_aware')
+    la_head, la_missing = V.load_csv(la_run, 'headline.csv', 'evaluate_layer_aware.py')
+    la_split, _ = V.load_csv(la_run, 'splits_summary.csv', 'evaluate_layer_aware.py')
+    orig = None
+    if la_head is not None:
+        orig = la_head[la_head.evaluation.str.startswith('original')].set_index('strategy')
+    peak = {s: held.loc[s, 'peak_test_load'] for s in ui.C.STRATEGIES}
+    if orig is not None:
+        peak = {'static': peak['static'], 'balanced': peak['balanced'],
+                'contiguous': orig.loc['contiguous', 'peak_load'], 'demand_aware': peak['demand_aware']}
+    name = dict(ui.STRATEGY_LABEL, static='Simple')  # this scene and its narration call static "Simple"
+    fig = go.Figure(go.Bar(x=[name[s] for s in peak], y=list(peak.values()),
+                           marker_color=[ui.STRATEGY_COLORS[s] for s in peak], texttemplate='%{y:.0f}',
+                           textposition='outside'))
     fig.update_layout(yaxis_title='Busiest GPU’s held-out load proxy (lower is better)', yaxis_range=[0, 1050])
-    ui.chart(fig, 'Peak simulated GPU load for three placement strategies on held-out requests', height=300)
+    ui.chart(fig, 'Peak simulated GPU load per placement strategy on held-out requests', height=300)
+    if orig is not None:
+        lat = ['static', 'contiguous', 'demand_aware', 'layer_aware']
+        fig2 = go.Figure(go.Bar(x=[name[s] for s in lat], y=[orig.loc[s, 'p95_latency_ms'] for s in lat],
+                                marker_color=[ui.STRATEGY_COLORS[s] for s in lat], texttemplate='%{y:.0f} ms',
+                                textposition='outside'))
+        fig2.update_layout(yaxis_title='Simulated p95 latency, ms (lower is better)',
+                           yaxis_range=[0, 1.2 * orig.loc[lat, 'p95_latency_ms'].max()])
+        ui.chart(fig2, 'Simulated p95 request latency on held-out requests, including the layer-aware planner', height=280)
+        vs_vllm = ui.pct(orig.loc['demand_aware', 'peak_load'], orig.loc['contiguous', 'peak_load'])
+        msg = (f'Against **vLLM’s default layout**, demand-aware placement has a {vs_vllm:.0f}% lower peak load. '
+               '**Layer-aware** balances each layer separately, because each layer waits for its slowest GPU')
+        if la_split is not None and (la_split.strategy == 'layer_aware').any():
+            row = la_split.set_index('strategy').loc['layer_aware']
+            n_splits = json.loads((la_run / 'metadata.json').read_text())['params']['splits']
+            msg += (f'; over {n_splits:,} random held-out splits of 24 prompts it lowers simulated p95 by '
+                    f'{-row["mean_p95_latency_ms_vs_demand_aware_pct"]:.0f}% versus demand-aware')
+        st.caption(msg + '. Simulated hardware.')
+    elif la_missing:
+        st.caption(la_missing)
     left, right = st.columns(2)
     with left:
         st.markdown('**What we measured**  \nReal expert routing, single-device forward-pass timings and checkpoint sizes.')

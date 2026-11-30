@@ -11,19 +11,110 @@ import pandas as pd
 from . import config as C
 
 
-def assign(demand: np.ndarray, strategy: str, speeds, capacity: int) -> np.ndarray:
+def _layer_ids(n_experts: int, layers) -> np.ndarray:
+    """Layer of each expert. Default: canonical (layer, expert) order with EXPERTS_PER_LAYER per layer, or a
+    single layer when the count does not divide (small synthetic inputs)."""
+    if layers is not None:
+        layers = np.asarray(layers)
+        if len(layers) != n_experts:
+            raise ValueError(f"layers has {len(layers)} entries for {n_experts} experts")
+        return layers
+    if n_experts % C.EXPERTS_PER_LAYER == 0:
+        return np.arange(n_experts) // C.EXPERTS_PER_LAYER
+    return np.zeros(n_experts, dtype=int)
+
+
+def _contiguous(layers: np.ndarray, n: int, capacity: int) -> np.ndarray:
+    """vLLM's expert map: in every layer, rank r holds the block [r*E//n, (r+1)*E//n), the last rank also taking
+    the remainder. Ignores demand and GPU speed."""
+    out = np.empty(len(layers), dtype=int)
+    for layer in np.unique(layers):
+        idx = np.flatnonzero(layers == layer)
+        base = len(idx) // n
+        pos = np.arange(len(idx))
+        out[idx] = np.minimum(pos // base, n - 1) if base else pos
+    counts = np.bincount(out, minlength=n)
+    if counts.max() > capacity:
+        raise ValueError(f"contiguous layout needs {counts.max()} slots on a GPU, capacity is {capacity}")
+    return out
+
+
+def _refine_layer(bins: list[list[int]], demand: np.ndarray, speeds: np.ndarray, max_rounds: int = 500) -> None:
+    """Swap one expert of the slowest GPU (highest load / speed) with one elsewhere, best swap first, while that
+    lowers the slowest GPU's time. Swaps keep every GPU's expert count, so slot limits still hold."""
+    n = len(bins)
+    loads = np.array([demand[b].sum() for b in bins], dtype=float)
+    for _ in range(max_rounds):
+        norm = loads / speeds
+        hi = int(np.argmax(norm))
+        best = None
+        for g in range(n):
+            if g == hi:
+                continue
+            for ia, a in enumerate(bins[hi]):
+                for ib, b in enumerate(bins[g]):
+                    d = demand[a] - demand[b]
+                    if d <= 0:
+                        continue
+                    m = max((loads[hi] - d) / speeds[hi], (loads[g] + d) / speeds[g])
+                    if m < norm[hi] - 1e-9 and (best is None or m < best[0] - 1e-12):
+                        best = (m, g, ia, ib, d)
+        if best is None:
+            return
+        _, g, ia, ib, d = best
+        bins[hi][ia], bins[g][ib] = bins[g][ib], bins[hi][ia]
+        loads[hi] -= d
+        loads[g] += d
+
+
+def _layer_aware(demand: np.ndarray, layers: np.ndarray, speeds: np.ndarray, capacity: int) -> np.ndarray:
+    """demand_aware applied to each layer on its own, then swap refinement.
+
+    Each layer gives GPU g at most ceil(free_g * layer_size / experts_left) slots: proportional to the slots it has
+    left, so no GPU uses up its capacity on early layers. The caps sum to at least the layer size and the free
+    slots always cover the experts left, so every layer can be placed."""
+    n = len(speeds)
+    out = np.empty(len(demand), dtype=int)
+    free = np.full(n, capacity, dtype=int)
+    left = len(demand)
+    for layer in np.unique(layers):
+        idx = np.flatnonzero(layers == layer)
+        cap = np.minimum(free, -(-free * len(idx) // left))
+        loads = np.zeros(n)
+        bins: list[list[int]] = [[] for _ in range(n)]
+        for i in sorted(idx, key=lambda i: (-demand[i], i)):
+            g = min((g for g in range(n) if len(bins[g]) < cap[g]),
+                    key=lambda g: ((loads[g] + demand[i]) / speeds[g], g))
+            bins[g].append(i)
+            loads[g] += demand[i]
+        _refine_layer(bins, demand, speeds)
+        for g, b in enumerate(bins):
+            out[b] = g
+            free[g] -= len(b)
+        left -= len(idx)
+    return out
+
+
+def assign(demand: np.ndarray, strategy: str, speeds, capacity: int, layers=None) -> np.ndarray:
     """Return gpu_id for each expert (experts in canonical (layer, expert) order).
 
     static        round-robin by expert index (i mod n), skipping full GPUs
     balanced      greedy: highest-demand expert -> GPU with lowest raw load (ignores speed)
     demand_aware  greedy: highest-demand expert -> GPU minimising (load + demand) / speed
+    contiguous    vLLM's layout: equal blocks of each layer's experts in index order (ignores demand and speed)
+    layer_aware   demand_aware per layer, then swaps that lower each layer's slowest GPU
     Ties break toward the lower GPU id; demand ties keep canonical order (stable sort).
+    `layers` gives each expert's layer (only contiguous and layer_aware use it).
     """
     demand = np.asarray(demand, dtype=float)
     speeds = np.asarray(speeds, dtype=float)
     n = len(speeds)
     if capacity * n < len(demand):
         raise ValueError(f"Insufficient capacity: {n} GPUs x {capacity} slots < {len(demand)} experts")
+    if strategy == "contiguous":
+        return _contiguous(_layer_ids(len(demand), layers), n, capacity)
+    if strategy == "layer_aware":
+        return _layer_aware(demand, _layer_ids(len(demand), layers), speeds, capacity)
     loads = np.zeros(n)
     counts = np.zeros(n, dtype=int)
     out = np.empty(len(demand), dtype=int)
@@ -33,7 +124,7 @@ def assign(demand: np.ndarray, strategy: str, speeds, capacity: int) -> np.ndarr
     elif strategy in ("balanced", "demand_aware"):
         order = sorted(range(len(demand)), key=lambda i: -demand[i])
     else:
-        raise ValueError(f"Unknown strategy {strategy!r}; expected one of {C.STRATEGIES}")
+        raise ValueError(f"Unknown strategy {strategy!r}; expected one of {C.ALL_STRATEGIES}")
 
     for i in order:
         d = demand[i]
@@ -57,7 +148,8 @@ def plan(train_demand: pd.Series, cfg: C.SimConfig, strategies=C.STRATEGIES, eva
         base["test_demand"] = eval_demand.reindex(train_demand.index, fill_value=0).to_numpy()
     frames = []
     for s in strategies:
-        gpu = assign(base.train_demand.to_numpy(), s, cfg.gpu_speeds, cfg.capacity_slots)
+        gpu = assign(base.train_demand.to_numpy(), s, cfg.gpu_speeds, cfg.capacity_slots,
+                     layers=base.layer_id.to_numpy())
         frames.append(base.assign(gpu_id=gpu, strategy=s))
     return pd.concat(frames, ignore_index=True)
 
@@ -113,6 +205,29 @@ def summary(placements: pd.DataFrame, demand_col: str, cfg: C.SimConfig, strateg
             "max_weight_gb": float(m.weight_gb.max()),
             "feasible": bool(m.feasible.all()),
         })
+    return pd.DataFrame(rows)
+
+
+def layer_summary(placements: pd.DataFrame, demand_col: str, cfg: C.SimConfig, strategies=None) -> pd.DataFrame:
+    """Per-layer view. Layers run one after another and each waits for its slowest GPU, so the sum over layers of
+    the slowest GPU's (load / speed) is a latency proxy that whole-model peak load does not capture.
+
+    layer_critical_path  sum over layers of max_g(layer load_g / speed_g)
+    layer_lower_bound    the same with each layer's work split exactly in proportion to speed
+    mean/max_layer_imbalance  per layer: slowest GPU / that layer's lower bound"""
+    strategies = placements.strategy.unique() if strategies is None else strategies
+    speeds = np.asarray(cfg.gpu_speeds, float)
+    rows = []
+    for s in strategies:
+        r = placements[placements.strategy == s]
+        grid = (r.pivot_table(index="layer_id", columns="gpu_id", values=demand_col, aggfunc="sum")
+                .reindex(columns=range(cfg.num_gpus), fill_value=0).fillna(0).to_numpy(float))
+        slowest = (grid / speeds).max(axis=1)
+        best = grid.sum(axis=1) / speeds.sum()
+        ratio = np.divide(slowest, best, out=np.ones_like(slowest), where=best > 0)
+        rows.append({"strategy": s, "layer_critical_path": float(slowest.sum()),
+                     "layer_lower_bound": float(best.sum()),
+                     "mean_layer_imbalance": float(ratio.mean()), "max_layer_imbalance": float(ratio.max())})
     return pd.DataFrame(rows)
 
 

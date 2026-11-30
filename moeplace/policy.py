@@ -89,8 +89,10 @@ def decide(train_traces: S.Traces, layouts: dict[str, S.Layout], cfg: C.SimConfi
 
 def build_layouts(routing: pd.DataFrame, cfg: C.SimConfig) -> tuple[pd.DataFrame, dict[str, S.Layout]]:
     """Placements from TRAINING demand only (as evaluate_placement.py did)."""
-    placements = P.plan(D.demand(routing, cfg.train_ids), cfg, eval_demand=D.demand(routing, cfg.test_ids))
-    return placements, {s: P.layout(placements, s) for s in C.STRATEGIES}
+    strategies = tuple(dict.fromkeys((*C.STRATEGIES, cfg.source_strategy, cfg.target_strategy)))
+    placements = P.plan(D.demand(routing, cfg.train_ids), cfg, strategies,
+                        eval_demand=D.demand(routing, cfg.test_ids))
+    return placements, {s: P.layout(placements, s) for s in strategies}
 
 
 def evaluate(routing: pd.DataFrame, cfg: C.SimConfig, layouts: dict[str, S.Layout] | None = None):

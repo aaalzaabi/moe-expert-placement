@@ -35,7 +35,11 @@ LEGACY_EXPERT_BYTES = 8_000_000  # original Phase 4B-4E placeholder (not calibra
 GB = 1e9
 MB = 1e6
 
-STRATEGIES = ("static", "balanced", "demand_aware")
+STRATEGIES = ("static", "balanced", "demand_aware")  # the published comparison (dashboard, reproduction)
+# Added after comparing with the group's subsystem: vLLM's own block layout as a deployable reference, and a
+# per-layer variant of demand_aware (layers run one after another, so each layer's slowest GPU sets latency).
+EXTRA_STRATEGIES = ("contiguous", "layer_aware")
+ALL_STRATEGIES = STRATEGIES + EXTRA_STRATEGIES
 LINK_MODELS = ("directed", "shared_port")
 ARRIVAL_PROCESSES = ("fixed", "poisson")
 POLICIES = ("never_migrate", "always_migrate", "cost_aware")
@@ -138,8 +142,8 @@ class SimConfig:
         if self.arrival_gap_ms < 0:
             errs.append("arrival_gap_ms must be >= 0")
         for name in ("source_strategy", "target_strategy"):
-            if getattr(self, name) not in STRATEGIES:
-                errs.append(f"{name} must be one of {STRATEGIES}")
+            if getattr(self, name) not in ALL_STRATEGIES:
+                errs.append(f"{name} must be one of {ALL_STRATEGIES}")
         if set(self.train_ids) & set(self.test_ids):
             errs.append(f"train_ids {self.train_ids} and test_ids {self.test_ids} overlap (evaluation leakage)")
         if not self.train_ids or not self.test_ids:

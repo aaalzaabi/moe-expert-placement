@@ -195,7 +195,36 @@ with st.container(border=True):
 
 if pending:
     p = pending[0]
+    prop = p['proposal']
+    mig = prop.migration
     st.markdown('**Human approval** · the proposal remains pending until you choose.')
+    move = (f"copies **{int(mig['new_copies'])} experts** ({mig['bytes'] / 1e9:.1f} GB, about "
+            f"{mig['est_time_s']:.0f} s of transfers)")
+    finite = prop.J_current_forecast not in (float('inf'), float('-inf')) and prop.J_current_forecast > 0
+    gain = (f" and lowers the forecast load on the busiest device by "
+            f"**{100 * (prop.J_current_forecast - prop.J_new_forecast) / prop.J_current_forecast:.0f}%**") if finite else ''
+    if prop.reason == 'consolidate':
+        if_yes = (f"The agent switches **{len(prop.devices_off)} device(s) off** to save power and {move}. "
+                  'Forecast utilisation stays under the target.')
+        if_no = ('Every device stays on. In the same hour the agent falls back to the full-capacity layout, '
+                 'which the rules check again.')
+    elif prop.reason == 'restore':
+        if_yes = f"The agent applies this restore: it {move} so the lost capacity is replaced."
+        if_no = ('A failure is never left unrepaired: the agent falls back to its own safety-checked restore, '
+                 'which needs no approval. Only this particular layout is refused.')
+    else:
+        if_yes = f"The agent applies the new layout: it {move}{gain}."
+        if_no = ('Nothing moves and the current layout keeps serving, with its current load. '
+                 'The agent may propose again in a later hour if demand still justifies it.')
+    a, b = st.columns(2)
+    with a.container(border=True, height='stretch'):
+        st.markdown(':material/check_circle: **If you approve**')
+        st.markdown(if_yes)
+        st.caption('Logged as human-approved. The next hour starts from the new layout.')
+    with b.container(border=True, height='stretch'):
+        st.markdown(':material/block: **If you deny**')
+        st.markdown(if_no)
+        st.caption('Logged as human-denied. The transfer and its risk to running requests are avoided.')
     yes, no = st.columns(2)
     choice = None
     if yes.button('Approve this simulated change', key='av_approve', type='primary', width='stretch'):

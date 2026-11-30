@@ -28,12 +28,13 @@ from moeplace.registry import BY_PATH  # noqa: E402
 # ------------------------------------------------------------------ palette
 TEAL, BLUE, VIOLET, AMBER, PINK, SLATE, GREEN, RED = (
     "#2dd4bf", "#60a5fa", "#a78bfa", "#f59e0b", "#f472b6", "#94a3b8", "#34d399", "#f87171")
-STRATEGY_COLORS = {"static": SLATE, "balanced": BLUE, "demand_aware": TEAL}
+STRATEGY_COLORS = {"static": SLATE, "balanced": BLUE, "demand_aware": TEAL, "contiguous": AMBER, "layer_aware": VIOLET}
 POLICY_COLORS = {"never_migrate": SLATE, "always_migrate": AMBER, "cost_aware": TEAL,
                  "static": SLATE, "migrate": AMBER}
 CATEGORY_COLORS = {"ai": TEAL, "coding": BLUE, "general": VIOLET}
 GPU_COLORS = [TEAL, BLUE, VIOLET, AMBER, PINK, GREEN, RED, SLATE]
-STRATEGY_LABEL = {"static": "Static", "balanced": "Load-balanced", "demand_aware": "Demand-aware"}
+STRATEGY_LABEL = {"static": "Static", "balanced": "Load-balanced", "demand_aware": "Demand-aware",
+                  "contiguous": "vLLM default", "layer_aware": "Layer-aware"}
 POLICY_LABEL = {"never_migrate": "Never migrate", "always_migrate": "Always migrate", "cost_aware": "Cost-aware"}
 HEAT = [[0, "#0b1a2e"], [0.15, "#0f3a58"], [0.4, "#0f7487"], [0.7, "#2dd4bf"], [1, "#e6fffa"]]
 
