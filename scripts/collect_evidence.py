@@ -50,6 +50,7 @@ CATEGORY = {
     "test_live_answer": "integration", "test_service": "integration + end-to-end (API/DB)",
     "test_dashboard": "end-to-end (UI)", "test_dashboard_multisite": "end-to-end (UI)",
     "test_presentation_flow": "end-to-end (UI)", "test_extended_prompts": "integration (regression)",
+    "test_dashboard_api": "end-to-end (UI -> API -> DB)", "test_multisite_sim": "unit + integration",
 }
 NEGATIVE_WORDS = ("reject", "invalid", "error", "fail", "missing", "bad", "unknown", "block", "stale", "conflict",
                   "denied", "deny", "raise", "refuse", "violat", "leak", "corrupt", "empty", "negative",
@@ -244,6 +245,23 @@ def main() -> int:
                 md(ss), "", "Learning curve (training prompts per category; test on the remaining prompts):", "",
                 md(cs), ""]
 
+    la = latest("layer_aware-")
+    if la is not None:
+        hl = pd.read_csv(la / "headline.csv")
+        ss = pd.read_csv(la / "splits_summary.csv")
+        hl.to_csv(OUT / "layer_aware_headline.csv", index=False)
+        ss.to_csv(OUT / "layer_aware_splits.csv", index=False)
+        cols = ["evaluation", "strategy", "peak_load", "layer_critical_path", "layer_lower_bound",
+                "max_layer_imbalance", "p95_latency_ms", "makespan_ms"]
+        doc += ["### 3.2 vLLM contiguous baseline and layer-aware placement", "",
+                f"Run `{la.name}` (`scripts/evaluate_layer_aware.py`). `contiguous` is vLLM's default layout (equal "
+                "blocks of each layer's experts in index order). `layer_aware` applies the demand-aware rule inside "
+                "each layer, then swaps experts to lower each layer's slowest GPU. 'layer_critical_path' is the sum "
+                "over the 16 layers of the slowest GPU's load; simulated hardware as above.", "",
+                md(hl[[c for c in cols if c in hl]]), "",
+                "Random 50/50 splits, mean change relative to demand-aware (negative = better than demand-aware); "
+                "'share_lower_*' = share of splits where the strategy beats demand-aware:", "", md(ss), ""]
+
     rt = replicate_table()
     if not rt.empty:
         rt.to_csv(OUT / "replicates_summary.csv", index=False)
@@ -273,6 +291,29 @@ def main() -> int:
         doc += ["## 6. Six operational use cases (simulated, 47 hourly decisions each)", "", f"Run `{uc.name}`. "
                 "Objective: lower is better; oracle = same planner with perfect foresight.", "",
                 md(u[[c for c in cols if c in u.columns]], "{:.3f}"), ""]
+    mv = latest("multisite_validation-")
+    if mv:
+        v = pd.read_csv(mv / "validation.csv")
+        st = pd.read_csv(mv / "stress.csv")
+        v.to_csv(OUT / "multisite_validation.csv", index=False)
+        st.to_csv(OUT / "multisite_stress.csv", index=False)
+        vcols = ["use_case", "window", "J_analytic", "util_max_simulated", "L_analytic_ms", "network_simulated_ms",
+                 "network_ci95_ms", "error_network_pct", "queue_simulated_ms", "added_p95_simulated_ms",
+                 "error_total_ms", "error_total_pct"]
+        scols = ["test", "service_us", "J_target", "L_analytic_ms", "network_simulated_ms", "queue_simulated_ms",
+                 "queue_correction_ms", "error_total_pct"]
+        doc += ["## 6.1 Analytic multi-site latency vs request-level simulation", "",
+                f"Run `{mv.name}` (`scripts/validate_multisite.py`, `moeplace/multisite_sim.py`). For each use case "
+                "the planner plans the busiest and quietest window of the first evaluation day; 40,000 simulated "
+                "tokens x 3 seeds then flow through that plan (Poisson arrivals, FIFO queues on GPUs and WAN links, "
+                "round trip per remote layer). 'network' is what the analytic L predicts; 'queue' is the waiting the "
+                "analytic model leaves out. error = analytic - simulated (negative = model too optimistic). "
+                "uc5/uc6 share uc1's traffic and topology, so their normal windows repeat uc1. Hardware HYPOTHETICAL.",
+                "", md(v[[c for c in vcols if c in v]], "{:.3f}"), "",
+                "Where the analytic model stops being accurate (uc1 peak plan; 'load' scales demand, 'granularity' "
+                "serves each assignment in a 2 ms batch slot instead of 20 us at the same utilisation; "
+                "'queue_correction_ms' is a simple M/D/1 per-device estimate):", "",
+                md(st[[c for c in scols if c in st]], "{:.3f}"), ""]
     bench = OUT / "api_bench.csv"
     if bench.exists():
         doc += ["## 7. Planner API response time (measured)", "",

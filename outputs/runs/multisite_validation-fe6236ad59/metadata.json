@@ -1,0 +1,27 @@
+{
+  "run_id": "multisite_validation-fe6236ad59",
+  "name": "multisite_validation",
+  "status": "complete",
+  "created_utc": "2026-12-07T11:17:55+00:00",
+  "command": "scripts/validate_multisite.py",
+  "params": {
+    "tokens": 40000,
+    "seeds": 3,
+    "only": null
+  },
+  "routing_file": "outputs/workload_routing.csv",
+  "routing_sha256": "d552124bdde4eb819a8c6a80b479d02ad1a899130f123796daab741a5e502366",
+  "result_kind": "simulated",
+  "assumptions": "Sites, GPUs, speeds, bandwidth, RTT and per-assignment service times are HYPOTHETICAL (CostModel). Expert-routing profiles are MEASURED on OLMoE; site traffic is synthetic. Per-token co-selection of experts is not in the measured profiles, so the simulator samples each layer's 8 experts with the measured marginal probabilities. Intra-site transfers are ignored, as in the analytic model.",
+  "files": [
+    "stress.csv",
+    "validation.csv"
+  ],
+  "versions": {
+    "python": "3.11.14",
+    "numpy": "2.4.6",
+    "pandas": "3.0.6",
+    "moeplace": "0.3.0",
+    "platform": "macOS-15.8.2-arm64-arm-64bit"
+  }
+}

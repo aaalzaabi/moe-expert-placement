@@ -33,6 +33,7 @@ pages = {
         st.Page("app_pages/present.py", title="Guided story", icon=":material/slideshow:"),
         st.Page("app_pages/my_prompt.py", title="Try your own prompt", icon=":material/edit_note:"),
         st.Page("app_pages/agent_visual.py", title="See the agent decide", icon=":material/smart_toy:"),
+        st.Page("app_pages/approvals.py", title="Approve through the API", icon=":material/verified_user:"),
         st.Page("app_pages/assistant_chat.py", title="Ask the assistant", icon=":material/support_agent:"),
     ],
     "Research · model and placement": [

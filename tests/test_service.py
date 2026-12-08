@@ -23,7 +23,7 @@ from service import planning as PL
 from service.app import create_app
 from service.db import PlanRow
 from service.schemas import Scenario
-from service.settings import Settings
+from service.settings import Settings, parse_tokens
 
 SCENARIO = json.loads((PROJECT_ROOT / "examples" / "scenario.json").read_text())
 
@@ -248,6 +248,83 @@ class TestHumanApproval(ServiceCase):
         self.assertEqual(self.client.post(f"/proposals/{p['id']}/approve", json={"approver": "x"}).status_code, 409)
         self.assertEqual(self.client.post(f"/proposals/{p['id']}/apply").status_code, 409)
         self.assertEqual(self.client.get("/plans/active").status_code, 404)
+
+
+OPERATOR, APPROVER, APPROVER2 = "op-token-0123456789", "ap-token-0123456789", "ap2-token-0123456789"
+
+
+class TestAuthentication(ServiceCase):
+    """MOE_API_TOKENS on: writes need a token, the approver comes from the token, no self-approval."""
+    settings_kw = {"approval_gb": 1.0,
+                   "api_tokens": parse_tokens(f"{OPERATOR}:omar:operator,{APPROVER}:ayesha:approver,"
+                                              f"{APPROVER2}:sara:approver")}
+
+    @staticmethod
+    def auth(token):
+        return {"Authorization": f"Bearer {token}"}
+
+    def test_writes_without_a_valid_token_are_refused_and_write_nothing(self):
+        for headers in ({}, self.auth("wrong-token-0123456789"), {"Authorization": f"Basic {OPERATOR}"}):
+            with self.subTest(headers=headers):
+                r = self.client.post("/proposals", json=SCENARIO, headers=headers)
+                self.assertEqual(r.status_code, 401, r.text)
+                self.assertEqual(r.headers["WWW-Authenticate"], "Bearer")
+        self.assertEqual(self.client.get("/proposals").json(), [])
+        self.assertEqual(self.client.get("/audit").json(), [])
+        self.assertEqual(self.client.get("/health").json()["authentication"], "on")
+
+    def test_operator_cannot_approve(self):
+        p = self.propose(**self.auth(OPERATOR))
+        r = self.client.post(f"/proposals/{p['id']}/approve", json={}, headers=self.auth(OPERATOR))
+        self.assertEqual(r.status_code, 403, r.text)
+        self.assertEqual(self.client.get(f"/proposals/{p['id']}").json()["status"], "awaiting_approval")
+
+    def test_approver_name_comes_from_the_token(self):
+        p = self.propose(**self.auth(OPERATOR))
+        r = self.client.post(f"/proposals/{p['id']}/approve", json={"approver": "somebody-else"},
+                             headers=self.auth(APPROVER))
+        self.assertEqual(r.status_code, 403, r.text)   # cannot decide in someone else's name
+        r = self.client.post(f"/proposals/{p['id']}/approve", json={"comment": "ok"}, headers=self.auth(APPROVER))
+        self.assertEqual(r.json()["status"], "ready", r.text)
+        self.assertEqual(self.client.post(f"/proposals/{p['id']}/apply", headers=self.auth(OPERATOR)).status_code, 200)
+        audit = self.client.get("/audit", params={"proposal_id": p["id"]}).json()
+        self.assertEqual([(e["event"], e["actor"]) for e in audit],
+                         [("proposal_created", "user:omar"), ("approval_requested", "authoriser"),
+                          ("human_approved", "human:ayesha"), ("plan_activated", "user:omar")])
+        self.assertTrue(audit[2]["detail"]["authenticated"])
+
+    def test_nobody_approves_their_own_proposal(self):
+        p = self.propose(**self.auth(APPROVER))
+        r = self.client.post(f"/proposals/{p['id']}/approve", json={}, headers=self.auth(APPROVER))
+        self.assertEqual(r.status_code, 403, r.text)
+        self.assertIn("cannot approve", r.json()["detail"])
+        self.assertEqual(self.client.get(f"/proposals/{p['id']}").json()["status"], "awaiting_approval")
+        r = self.client.post(f"/proposals/{p['id']}/approve", json={}, headers=self.auth(APPROVER2))
+        self.assertEqual(r.json()["status"], "ready", r.text)
+
+    def test_reads_stay_open(self):
+        self.propose(**self.auth(OPERATOR))
+        for path in ("/health", "/proposals", "/audit"):
+            with self.subTest(path=path):
+                self.assertEqual(self.client.get(path).status_code, 200)
+
+    def test_token_settings_are_validated(self):
+        for raw in ("short:ayesha:approver", f"{OPERATOR}:omar", f"{OPERATOR}:omar:admin",
+                    f"{OPERATOR}:omar:operator,{OPERATOR}:sara:approver", f"{OPERATOR}::operator"):
+            with self.subTest(raw=raw), self.assertRaises(ConfigError):
+                parse_tokens(raw)
+        self.assertEqual(parse_tokens(""), {})
+        s = Settings.from_env({"MOE_API_TOKENS": f"{APPROVER}:ayesha:approver"})
+        self.assertTrue(s.auth_enabled)
+        self.assertNotIn(APPROVER, repr(s))   # tokens never appear in logs of the settings
+
+
+class TestAuthenticationOff(ServiceCase):
+    def test_approver_name_is_required_without_authentication(self):
+        p = self.client.post("/proposals", json=scenario(**{})).json()
+        r = self.client.post(f"/proposals/{p['id']}/deny", json={})
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertEqual(self.client.get("/health").json()["authentication"], "off")
 
 
 class TestResidency(ServiceCase):
