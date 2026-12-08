@@ -115,10 +115,14 @@ hourly in the design, so ~16 ms per decision leaves a very large margin.
 
 ## Limitations
 
-* **No authentication or authorisation.** The architecture specifies authenticated callers; the implementation
-  does not have them yet. The `approver` name is self-declared, so the approval step records who claims to approve
-  but cannot prove it. Before any real use: put the API behind an identity-aware proxy or add OAuth2 / API keys,
-  and take the approver from the authenticated identity.
+* **Token authentication, not OIDC.** With `MOE_API_TOKENS` set (`token:name:role`, roles `operator` and
+  `approver`), every write needs `Authorization: Bearer <token>`: a missing or unknown token gets 401, an operator
+  who tries to approve gets 403, the approver's name is taken from the token (a different name in the body gets
+  403), and nobody can approve a proposal they created (403; separation of duties, checked against the
+  `proposal_created` audit event). Reads stay open. Tokens are static and configured by environment variable: there
+  is no login page, expiry or rotation, and no identity provider. Without `MOE_API_TOKENS` authentication is off
+  and the approver name is self-declared, so the API must stay on localhost. Next step: an identity-aware proxy
+  (OIDC) that passes the user and role to the API.
 * No connection to a serving engine: `apply` changes the active plan in the database only.
 * Changing the set of sites is rejected (it is a new deployment, not a re-placement).
 * Demand in a request is the expected demand for the next horizon; the API does not run the forecaster itself.

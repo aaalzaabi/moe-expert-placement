@@ -17,6 +17,7 @@ st.caption('OPERATIONS AGENT · multi-site simulation')
 st.title('See the agent decide')
 st.markdown('Choose a situation, then run **one simulated hour at a time** (up to 6). The agent may wait in early hours and act later, so keep clicking to see how it responds. Follow the highlighted steps to see why the agent acts—or keeps the current plan.')
 st.caption('Site traffic is synthetic, based on measured OLMoE routing. Actions change only this session’s simulation.')
+st.page_link('app_pages/approvals.py', label='Real approvals with a database and audit log: Approve through the API', icon=':material/verified_user:')
 key = st.segmented_control('Situation', list(CASES), default='uc5_device_failure',
                            format_func=lambda k: CASES[k][0], key='av_case') or 'uc5_device_failure'
 st.info(CASES[key][2], icon=':material/info:')

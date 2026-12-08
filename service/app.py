@@ -4,7 +4,14 @@ Run (from the project root):
     .venv/bin/uvicorn service.app:create_app --factory --port 8000
 Interactive API documentation: http://localhost:8000/docs
 
+Authentication: set MOE_API_TOKENS ('token:name:role,...'; roles operator and approver). Then every write needs
+'Authorization: Bearer <token>': operators and approvers may create and apply proposals, only approvers may
+approve or deny, the approver's name comes from the token, and nobody can approve a proposal they created.
+Reads (health, plans, proposals, audit) stay open. Without MOE_API_TOKENS authentication is off (localhost only).
+
 Error contract (body is always {"detail": ...}):
+    401  missing or unknown token (authentication on)
+    403  the token's role may not do this, a different approver name was sent, or approving one's own proposal
     404  unknown proposal / plan
     409  not allowed in the current state (wrong status, stale proposal, Idempotency-Key reuse)
     422  invalid input, or a scenario that cannot be served (capacity, memory, residency, unknown category)
@@ -13,12 +20,13 @@ Error contract (body is always {"detail": ...}):
 """
 from __future__ import annotations
 
+import hmac
 import logging
 import time
 import uuid
 from typing import Literal
 
-from fastapi import FastAPI, Header, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -31,7 +39,7 @@ from . import workflow as WF
 from .db import PROPOSAL_STATUSES, init_db, make_engine
 from .planning import ScenarioError, measured_profiles
 from .schemas import AuditOut, DecisionIn, PlanOut, ProposalOut, Scenario
-from .settings import Settings
+from .settings import Identity, Settings
 
 log = logging.getLogger("service.api")
 
@@ -79,6 +87,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def _409(_, exc):
         return _error(409, exc)
 
+    @app.exception_handler(WF.Forbidden)
+    async def _403(_, exc):
+        log.warning("forbidden: %s", exc)
+        return _error(403, exc)
+
     @app.exception_handler(IntegrityError)
     async def _409_db(_, exc):
         log.warning("integrity error: %s", exc.orig)
@@ -100,6 +113,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         log.exception("unhandled error rid=%s", getattr(request.state, "rid", "-"))
         return _error(500, Exception(f"internal error (request id {getattr(request.state, 'rid', '-')})"))
 
+    # ------------------------------------------------------------------------------ authentication
+    def identity(authorization: str | None = Header(None, description="Bearer <token> (when MOE_API_TOKENS is set)")
+                 ) -> Identity | None:
+        """The caller's identity from the bearer token; None when authentication is off."""
+        if not settings.auth_enabled:
+            return None
+        scheme, _, token = (authorization or "").partition(" ")
+        found = None
+        if scheme.lower() == "bearer" and token:
+            for known, who in settings.api_tokens.items():   # constant-time compare against every token
+                if hmac.compare_digest(known.encode(), token.strip().encode()):
+                    found = who
+        if found is None:
+            log.warning("rejected request without a valid token")
+            raise HTTPException(401, "missing or unknown token", headers={"WWW-Authenticate": "Bearer"})
+        return found
+
+    def operator(who: Identity | None = Depends(identity)) -> Identity | None:
+        return who   # every known role may create and apply proposals
+
+    def approver(who: Identity | None = Depends(identity)) -> Identity | None:
+        if who is not None and who.role != "approver":
+            raise HTTPException(403, f"{who.name} has role '{who.role}'; only an approver may approve or deny")
+        return who
+
+    def actor(who: Identity | None) -> str:
+        return f"user:{who.name}" if who else "api"
+
+    def decision_maker(body: DecisionIn, who: Identity | None) -> str:
+        if who is None:
+            if not body.approver:
+                raise HTTPException(422, "approver is required when authentication is off")
+            return body.approver
+        if body.approver and body.approver != who.name:
+            raise HTTPException(403, f"the approver is taken from your token ({who.name}); "
+                                     f"you cannot decide as {body.approver!r}")
+        return who.name
+
     # ------------------------------------------------------------------------------ routes
     @app.get("/health", tags=["service"])
     def health():
@@ -118,7 +169,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             checks["routing_profiles"] = f"error: {exc}"
         ok = all(v.startswith("ok") for v in checks.values())
         return JSONResponse(status_code=200 if ok else 503,
-                            content={"status": "ok" if ok else "degraded", "version": __version__, **checks})
+                            content={"status": "ok" if ok else "degraded", "version": __version__,
+                                     "authentication": "on" if settings.auth_enabled else "off", **checks})
 
     @app.post("/plan", response_model=PlanOut, tags=["planning"])
     def plan(sc: Scenario):
@@ -129,10 +181,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/proposals", response_model=ProposalOut, status_code=201, tags=["proposals"])
     def create_proposal(sc: Scenario,
                         idempotency_key: str | None = Header(None, max_length=128,
-                                                             description="repeat-safe retries")):
+                                                             description="repeat-safe retries"),
+                        who: Identity | None = Depends(operator)):
         """Plan the scenario against the active plan and record the authoriser's verdict:
         'ready', 'awaiting_approval' (human needed) or 'rejected'."""
-        row, created = WF.create_proposal(factory, sc, settings, idempotency_key)
+        row, created = WF.create_proposal(factory, sc, settings, idempotency_key, actor=actor(who))
         return JSONResponse(status_code=201 if created else 200,
                             content=_proposal_out(row).model_dump(mode="json"))
 
@@ -146,18 +199,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return _proposal_out(WF.get_proposal(factory, proposal_id))
 
     @app.post("/proposals/{proposal_id}/approve", response_model=ProposalOut, tags=["proposals"])
-    def approve(proposal_id: int, body: DecisionIn):
+    def approve(proposal_id: int, body: DecisionIn, who: Identity | None = Depends(approver)):
         """Human approval of a proposal in 'awaiting_approval'."""
-        return _proposal_out(WF.decide(factory, proposal_id, True, body.approver, body.comment))
+        return _proposal_out(WF.decide(factory, proposal_id, True, decision_maker(body, who), body.comment,
+                                       authenticated=who is not None))
 
     @app.post("/proposals/{proposal_id}/deny", response_model=ProposalOut, tags=["proposals"])
-    def deny(proposal_id: int, body: DecisionIn):
-        return _proposal_out(WF.decide(factory, proposal_id, False, body.approver, body.comment))
+    def deny(proposal_id: int, body: DecisionIn, who: Identity | None = Depends(approver)):
+        return _proposal_out(WF.decide(factory, proposal_id, False, decision_maker(body, who), body.comment,
+                                       authenticated=who is not None))
 
     @app.post("/proposals/{proposal_id}/apply", response_model=ProposalOut, tags=["proposals"])
-    def apply(proposal_id: int):
+    def apply(proposal_id: int, who: Identity | None = Depends(operator)):
         """Activate a 'ready' proposal's plan. 409 if the active plan changed since it was assessed."""
-        return _proposal_out(WF.apply(factory, proposal_id))
+        return _proposal_out(WF.apply(factory, proposal_id, actor=actor(who)))
 
     @app.get("/plans/active", response_model=PlanOut, tags=["plans"])
     def active():

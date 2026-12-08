@@ -65,7 +65,9 @@ class Scenario(_Strict):
 
 
 class DecisionIn(_Strict):
-    approver: str = Field(min_length=1, max_length=128)
+    # Required when authentication is off. When it is on, the approver is the token's identity; a different
+    # name here is refused (403), so nobody can approve in someone else's name.
+    approver: str | None = Field(None, min_length=1, max_length=128)
     comment: str = Field("", max_length=1000)
 
 

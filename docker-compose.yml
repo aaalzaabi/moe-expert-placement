@@ -14,12 +14,15 @@ services:
     environment:
       MOE_DATABASE_URL: sqlite:////app/data/planner.db
       MOE_LOG_LEVEL: INFO
+      MOE_API_TOKENS: ${MOE_API_TOKENS:-}      # 'token:name:role,...' from a git-ignored .env; empty = auth off
     volumes: ["planner-data:/app/data"]
 
   dashboard:
     image: moe-expert-placement:latest
     depends_on: [api]
     ports: ["${MOE_DASHBOARD_PORT:-8501}:8501"]
+    environment:
+      MOE_API_URL: http://api:8000             # the dashboard's approval page calls the API container
     command: ["streamlit", "run", "dashboard/app.py", "--server.address=0.0.0.0", "--server.port=8501",
               "--server.headless=true", "--browser.gatherUsageStats=false"]
 

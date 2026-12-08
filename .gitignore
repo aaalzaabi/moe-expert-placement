@@ -23,3 +23,6 @@ docs/proposal/
 
 # Local planner database (service/, default MOE_DATABASE_URL)
 data/
+
+# local secrets for docker compose (MOE_PG_PASSWORD, MOE_API_TOKENS)
+.env

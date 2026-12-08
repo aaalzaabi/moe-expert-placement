@@ -1,7 +1,9 @@
 category,tests,negative_cases,passed,failed,total_s
-end-to-end (UI),53,14,53,0,19.0786
-integration,24,9,24,0,2.6411000000000002
-integration (regression),15,1,15,0,0.2563
-integration + end-to-end (API/DB),27,10,27,0,0.741
-unit,99,18,99,0,2.4799
-TOTAL,218,52,218,0,25.196899999999996
+end-to-end (UI -> API -> DB),7,1,7,0,1.0675
+end-to-end (UI),54,14,54,0,19.3734
+integration,24,9,24,0,2.7338
+integration (regression),15,1,15,0,0.25329999999999997
+integration + end-to-end (API/DB),34,11,34,0,0.8929
+unit,109,19,109,0,2.6274
+unit + integration,8,0,8,0,0.4638
+TOTAL,251,55,251,0,27.4121

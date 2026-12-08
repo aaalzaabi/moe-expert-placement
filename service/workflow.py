@@ -34,6 +34,10 @@ class Conflict(RuntimeError):
     """The request is valid but not allowed in the current state (HTTP 409)."""
 
 
+class Forbidden(PermissionError):
+    """The caller is known but may not do this (HTTP 403), e.g. approving their own proposal."""
+
+
 def _audit(s: Session, actor: str, event: str, proposal_id=None, plan_id=None, **detail) -> None:
     s.add(AuditEventRow(actor=actor, event=event, proposal_id=proposal_id, plan_id=plan_id, detail=detail))
 
@@ -102,8 +106,11 @@ def audit_log(factory: sessionmaker, proposal_id: int | None, limit: int) -> lis
 
 # ------------------------------------------------------------------------------------------- writes
 def create_proposal(factory: sessionmaker, sc: Scenario, settings: Settings,
-                    idempotency_key: str | None = None) -> tuple[ProposalRow, bool]:
+                    idempotency_key: str | None = None, actor: str = "api") -> tuple[ProposalRow, bool]:
     """Plan the scenario against the active plan and record the authoriser's verdict.
+
+    `actor` is who asked for it ('user:<name>' when authentication is on); it is kept in the audit log and used
+    to stop the same person from approving their own proposal.
 
     Returns (proposal, created). Repeating a request with the same Idempotency-Key returns the original proposal
     (created=False) instead of planning again; reusing a key with a different scenario is a Conflict."""
@@ -131,7 +138,7 @@ def create_proposal(factory: sessionmaker, sc: Scenario, settings: Settings,
                            util_new=a.util_new, migration=a.migration, checks=a.checks, needs_human=a.needs_human)
         s.add(prop)
         s.flush()
-        _audit(s, "api", "proposal_created", prop.id, plan.id, reason=a.reason, migration_gb=a.migration["gb"])
+        _audit(s, actor, "proposal_created", prop.id, plan.id, reason=a.reason, migration_gb=a.migration["gb"])
         failed = [c["check"] for c in a.checks if not c["passed"]]
         _audit(s, "authoriser", {"rejected": "authoriser_rejected", "awaiting_approval": "approval_requested",
                                  "ready": "authoriser_approved"}[status], prop.id, plan.id, failed_checks=failed)
@@ -140,22 +147,35 @@ def create_proposal(factory: sessionmaker, sc: Scenario, settings: Settings,
     return prop, True
 
 
-def decide(factory: sessionmaker, proposal_id: int, approve: bool, approver: str, comment: str = "") -> ProposalRow:
-    """Record a human decision on a proposal that is awaiting approval."""
+def proposer(s: Session, proposal_id: int) -> str | None:
+    """Actor of the proposal_created audit event ('api' when authentication was off)."""
+    return s.scalar(select(AuditEventRow.actor).where(AuditEventRow.proposal_id == proposal_id,
+                                                      AuditEventRow.event == "proposal_created"))
+
+
+def decide(factory: sessionmaker, proposal_id: int, approve: bool, approver: str, comment: str = "",
+           authenticated: bool = False) -> ProposalRow:
+    """Record a human decision on a proposal that is awaiting approval.
+
+    With authentication on, `approver` is the token's identity and must differ from the proposal's creator
+    (separation of duties: nobody approves their own large or residency-affecting change)."""
     with factory.begin() as s:
         prop = _proposal(s, proposal_id, lock=True)
         if prop.status != "awaiting_approval":
             raise Conflict(f"proposal {proposal_id} is '{prop.status}'; only 'awaiting_approval' can be decided")
+        if authenticated and approve and proposer(s, prop.id) == f"user:{approver}":
+            raise Forbidden(f"{approver} created proposal {proposal_id} and cannot approve it; "
+                            "another approver must decide")
         decision = "approve" if approve else "deny"
         s.add(ApprovalRow(proposal_id=prop.id, approver=approver, decision=decision, comment=comment))
         prop.status = "ready" if approve else "denied"
         _audit(s, f"human:{approver}", "human_approved" if approve else "human_denied", prop.id, prop.plan_id,
-               comment=comment)
+               comment=comment, authenticated=authenticated)
     log.info("proposal %s %s by %s", proposal_id, "approved" if approve else "denied", approver)
     return prop
 
 
-def apply(factory: sessionmaker, proposal_id: int) -> ProposalRow:
+def apply(factory: sessionmaker, proposal_id: int, actor: str = "api") -> ProposalRow:
     """Make the proposal's plan the active plan, if the active plan is still the one it was assessed against."""
     stale = False
     with factory.begin() as s:
@@ -167,7 +187,7 @@ def apply(factory: sessionmaker, proposal_id: int) -> ProposalRow:
         if active_id != prop.base_plan_id:
             # Assessed against a plan that is no longer active: its gain and migration cost are no longer valid.
             prop.status = "stale"
-            _audit(s, "api", "proposal_stale", prop.id, prop.plan_id,
+            _audit(s, actor, "proposal_stale", prop.id, prop.plan_id,
                    assessed_against=prop.base_plan_id, active_now=active_id)
             stale = True
         else:
@@ -178,7 +198,7 @@ def apply(factory: sessionmaker, proposal_id: int) -> ProposalRow:
             plan = s.get(PlanRow, prop.plan_id)
             plan.status, plan.activated_at = "active", now
             prop.status, prop.applied_at = "applied", now
-            _audit(s, "api", "plan_activated", prop.id, plan.id, replaced_plan=active_id,
+            _audit(s, actor, "plan_activated", prop.id, plan.id, replaced_plan=active_id,
                    migration_gb=prop.migration.get("gb"))
     if stale:
         log.warning("proposal %s is stale (assessed against plan %s, active is %s)",
